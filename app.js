@@ -815,9 +815,23 @@ async function renderSettings() {
 
     <section class="section">
       <div class="kicker">About</div><h2>關於</h2>
-      <p>照片日記 v6　·　所有資料只存在這部手機，不會上傳到任何地方。</p>
+      <p>照片日記 v7　·　所有資料只存在這部手機，不會上傳到任何地方。</p>
       <p id="persist"></p>
+      <button class="btn block" id="force-update">強制更新 App</button>
+      <p class="small muted" style="margin-top:8px">上傳新版後沒有變化時使用。只會重新下載程式，日記和照片不受影響。</p>
     </section>`;
+
+  app.querySelector('#force-update').addEventListener('click', async ev => {
+    if (!navigator.onLine) { toast('需要連上網路才能更新'); return; }
+    ev.target.disabled = true;
+    ev.target.textContent = '更新中…';
+    try {
+      // 只清掉程式的快取（不會動到 IndexedDB 裡的日記）
+      if ('caches' in window) for (const k of await caches.keys()) if (k.startsWith('photo-diary-v')) await caches.delete(k);
+      if (navigator.serviceWorker) for (const r of await navigator.serviceWorker.getRegistrations()) await r.unregister();
+    } catch (err) { console.error(err); }
+    location.reload();
+  });
 
   if (navigator.storage && navigator.storage.estimate) {
     navigator.storage.estimate().then(({ usage }) => { app.querySelector('#usage').textContent = fmtBytes(usage || 0); }).catch(() => {});
@@ -926,6 +940,15 @@ async function renderSettings() {
 
 /* ---------------- 啟動 ---------------- */
 if ('serviceWorker' in navigator && location.protocol !== 'file:') {
-  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js').catch(console.error));
+  const hadController = !!navigator.serviceWorker.controller;
+  window.addEventListener('load', () => navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(console.error));
+  // 新版下載好時自動重新整理一次，不用再關掉打開兩次（正在寫日記時不打斷）
+  let reloading = false;
+  navigator.serviceWorker.addEventListener('controllerchange', () => {
+    if (!hadController || reloading) return;
+    if (leaveGuard) { toast('新版已下載，下次打開就會更新'); return; }
+    reloading = true;
+    location.reload();
+  });
 }
 route();

@@ -1,5 +1,5 @@
 ﻿// 離線快取：修改任何檔案後，把版本號加 1，手機才會載入新版
-const CACHE = 'photo-diary-v6';
+const CACHE = 'photo-diary-v7';
 const FONT_CACHE = 'photo-diary-fonts';   // 字體另外存，更新版本時不會被清掉
 const ASSETS = [
   './',
@@ -12,7 +12,12 @@ const ASSETS = [
 ];
 
 self.addEventListener('install', event => {
-  event.waitUntil(caches.open(CACHE).then(c => c.addAll(ASSETS)).then(() => self.skipWaiting()));
+  // cache: 'reload'：一定向 GitHub 拿最新檔案，不用手機瀏覽器裡的舊副本
+  event.waitUntil(
+    caches.open(CACHE)
+      .then(c => c.addAll(ASSETS.map(u => new Request(u, { cache: 'reload' }))))
+      .then(() => self.skipWaiting())
+  );
 });
 
 self.addEventListener('activate', event => {
@@ -55,7 +60,7 @@ self.addEventListener('fetch', event => {
   event.respondWith(
     caches.open(CACHE).then(async cache => {
       const cached = await cache.match(req, { ignoreSearch: true });
-      const network = fetch(req)
+      const network = fetch(req, { cache: 'no-cache' })
         .then(res => { if (res.ok) cache.put(req, res.clone()); return res; })
         .catch(() => cached);
       return cached || network;
