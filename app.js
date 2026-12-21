@@ -34,6 +34,7 @@ const ICON = {
   search: svg('<circle cx="11" cy="11" r="6.5"/><path d="M20 20l-4-4"/>'),
   camera: svg('<path d="M4 8h3l2-3h6l2 3h3v11H4z"/><circle cx="12" cy="13" r="3.5"/>'),
   check: svg('<path d="M5 12.5l4.5 4.5L19 7.5"/>'),
+  shuffle: svg('<path d="M4 7h3.5c4 0 5 10 9 10H20"/><path d="M4 17h3.5c1.6 0 2.7-1.6 3.6-3.5M13 10c.9-1.7 2-3 3.5-3H20"/><path d="M17.5 4.5L20 7l-2.5 2.5M17.5 14.5L20 17l-2.5 2.5"/>'),
 };
 
 const app = document.getElementById('app');
@@ -204,6 +205,35 @@ async function route() {
   try { await routeInner(); } catch (err) { showFatal(err); }
 }
 
+let lastRandomId = null;
+
+// 回顧：1 個月前、半年前、N 年前的今天（每個時間點最多一篇，總共最多 4 篇）
+// 挑選順序：1 年前 → 1 個月前 → 半年前 → 更早的年份；顯示時由近到遠
+function memoriesFor(t) {
+  const [ty, tm, td] = t.split('-').map(Number);
+  const shift = months => {
+    const total = ty * 12 + (tm - 1) - months;
+    const y = Math.floor(total / 12), m = total % 12;
+    if (td > new Date(y, m + 1, 0).getDate()) return null; // 那個月沒有這一天（例如 2/30）
+    return `${y}-${pad(m + 1)}-${pad(td)}`;
+  };
+  const targets = [];
+  const years = [...new Set(entries.map(e => Number(e.date.slice(0, 4))))].filter(y => y < ty).sort((a, b) => b - a);
+  const yearT = years.map(y => ({ date: shift((ty - y) * 12), label: `${ty - y} 年前的今天` }));
+  const lastYear = yearT.find(x => x.label.startsWith('1 年'));
+  if (lastYear) targets.push(lastYear);
+  targets.push({ date: shift(1), label: '1 個月前的今天' });
+  targets.push({ date: shift(6), label: '半年前的今天' });
+  targets.push(...yearT.filter(x => x !== lastYear));
+  const out = [];
+  for (const tg of targets) {
+    if (out.length >= 4) break;
+    const e = tg.date && entries.filter(x => x.date === tg.date).pop(); // 當天最早的一篇
+    if (e) out.push({ e, label: tg.label });
+  }
+  return out.sort((a, b) => (a.e.date < b.e.date ? 1 : -1));
+}
+
 async function routeInner() {
   leaveGuard = null;
   currentHash = location.hash;
@@ -228,7 +258,17 @@ async function routeInner() {
     case 'calendar': return renderCalendar(params);
     case 'new': return renderEditor(null, params.get('date'));
     case 'edit': return renderEditor(segs[1]);
-    case 'entry': return renderEntry(segs[1]);
+    case 'entry': return renderEntry(segs[1], params);
+    case 'random': {
+      // 隨機翻一頁：盡量不要連續抽到同一篇
+      if (!entries.length) { location.replace('#/'); return; }
+      let pool = entries.filter(e => e.id !== lastRandomId);
+      if (!pool.length) pool = entries;
+      const pick = pool[Math.floor(Math.random() * pool.length)];
+      lastRandomId = pick.id;
+      location.replace(`#/entry/${pick.id}?r=1`);
+      return;
+    }
     case 'settings': return renderSettings();
     default: return renderList();
   }
@@ -278,12 +318,13 @@ function renderList() {
   const needBackup = entries.length > 0 && (Date.now() - lastBackup) > BACKUP_REMIND_DAYS * 864e5;
   const now = new Date();
   const t = todayStr();
-  const memories = entries.filter(e => e.date.slice(5) === t.slice(5) && e.date < t);
+  const memories = memoriesFor(t);
 
   app.innerHTML = `
     <header class="masthead">
       <div class="kicker">${WEEK_EN[now.getDay()]}, ${MONTH_EN[now.getMonth()]} ${now.getDate()}</div>
       <h1>我的日記</h1>
+      ${entries.length > 1 ? `<a class="shuffle-btn" href="#/random">${ICON.shuffle}<span>隨機翻一頁</span></a>` : ''}
     </header>
     ${needBackup ? `<div class="banner"><div class="spacer">${lastBackup ? '已經一段時間沒有備份了' : '還沒有備份過'}，記得備份，以免換手機時資料遺失。</div><a href="#/settings">去備份</a></div>` : ''}
     <div class="search-wrap">${ICON.search}<input class="search" type="search" placeholder="搜尋文字或照片註解" value="${esc(listState.q)}"></div>
@@ -305,7 +346,7 @@ function renderList() {
     let html = '';
     let i = 0;
     if (!filtering && memories.length) {
-      html += memories.map(e => storyHTML(e, i++, `On this day · ${now.getFullYear() - parts(e.date).y} 年前的今天`)).join('');
+      html += memories.map(({ e, label }) => storyHTML(e, i++, `On this day · ${label}`)).join('');
     }
     if (!filtered.length) {
       html += `<div class="empty"><div class="big">沒有找到</div><p>換個關鍵字或心情試試看。</p></div>`;
@@ -458,7 +499,16 @@ function renderCalendar() {
 }
 
 /* ---------------- 單篇檢視 ---------------- */
-function renderEntry(id) {
+function ago(date) {
+  const days = Math.round((new Date(todayStr()) - new Date(date)) / 864e5);
+  if (days <= 0) return '今天';
+  if (days < 30) return `${days} 天前`;
+  if (days < 365) return `${Math.floor(days / 30)} 個月前`;
+  return `${Math.floor(days / 365)} 年前`;
+}
+
+function renderEntry(id, params = new URLSearchParams()) {
+  const random = params.get('r') === '1';
   const e = entries.find(x => x.id === id);
   if (!e) { app.innerHTML = `<div class="empty"><div class="big">找不到這篇日記</div><a class="btn" href="#/">回到日記</a></div>`; return; }
   app.classList.add('entry-page');
@@ -485,9 +535,15 @@ function renderEntry(id) {
     ${mood ? `<div class="kicker" style="margin-top:10px;color:var(--text-2)">${mood.emoji}　${mood.label}</div>` : ''}
     <hr class="rule">
     ${e.text.trim() ? `<div class="entry-text">${esc(e.text)}</div>` : ''}
+    ${random ? `<div class="random-more">
+      <div class="kicker">隨機翻到 · ${ago(e.date)}</div>
+      <button class="btn block" id="again">${ICON.shuffle}　再翻一頁</button>
+    </div>` : ''}
     <div class="entry-foot">最後修改　${new Date(e.updatedAt).toLocaleString('zh-TW', { dateStyle: 'medium', timeStyle: 'short' })}</div>`;
 
   app.querySelector('#back').addEventListener('click', goBack);
+  // 用 replace：一直翻也不會累積上一頁，按返回直接回到列表
+  app.querySelector('#again')?.addEventListener('click', () => location.replace('#/random'));
 
   const car = app.querySelector('.carousel');
   if (car) {
@@ -728,7 +784,9 @@ function fmtBytes(n) {
 async function renderSettings() {
   const photoCount = entries.reduce((n, e) => n + e.photos.length, 0);
   const lastBackup = Number(localStorage.getItem('lastBackup') || 0);
-  const canShareFiles = !!(navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.json', { type: 'application/json' })] }));
+  const canShareFiles = !!(navigator.canShare && (
+    navigator.canShare({ files: [new File(['x'], 'x.json', { type: 'application/json' })] }) ||
+    navigator.canShare({ files: [new File(['x'], 'x.txt', { type: 'text/plain' })] })));
 
   app.innerHTML = `
     <header class="masthead"><div class="kicker">Settings</div><h1>設定</h1></header>
@@ -751,13 +809,13 @@ async function renderSettings() {
 
     <section class="section">
       <div class="kicker">Restore</div><h2>還原</h2>
-      <p>選擇之前的備份檔（.json）。相同的日記會被覆蓋，其他日記會保留。</p>
-      <label class="btn block">選擇備份檔<input type="file" id="import" accept=".json,application/json" hidden></label>
+      <p>選擇之前的備份檔（diary-backup 開頭的 .json 或 .txt）。相同的日記會被覆蓋，其他日記會保留。</p>
+      <label class="btn block">選擇備份檔<input type="file" id="import" accept=".json,.txt,application/json,text/plain" hidden></label>
     </section>
 
     <section class="section">
       <div class="kicker">About</div><h2>關於</h2>
-      <p>照片日記 v4　·　所有資料只存在這部手機，不會上傳到任何地方。</p>
+      <p>照片日記 v6　·　所有資料只存在這部手機，不會上傳到任何地方。</p>
       <p id="persist"></p>
     </section>`;
 
@@ -784,18 +842,38 @@ async function renderSettings() {
   }
   const markBackedUp = () => localStorage.setItem('lastBackup', String(Date.now()));
 
+  // 分享分兩步：照片多時準備備份檔要好幾秒，
+  // 但 Chrome 規定「按下按鈕後幾秒內」才能叫出分享選單，所以先準備好、再請使用者按一次。
   const shareBtn = app.querySelector('#share');
+  let readyFile = null;
+  const toShareFile = blob => {
+    const json = new File([blob], fileName, { type: 'application/json' });
+    if (navigator.canShare({ files: [json] })) return json;
+    // 有些手機不讓分享 .json，改用純文字檔（內容一樣，還原時也能選）
+    return new File([blob], fileName.replace(/\.json$/, '.txt'), { type: 'text/plain' });
+  };
   if (shareBtn) shareBtn.addEventListener('click', async () => {
-    shareBtn.disabled = true;
+    if (!readyFile) {
+      shareBtn.disabled = true;
+      try {
+        readyFile = toShareFile(await makeBackup());
+        shareBtn.textContent = '準備好了，點這裡存到雲端硬碟';
+      } catch (err) {
+        console.error(err); toast('備份失敗');
+      } finally { shareBtn.disabled = false; }
+      return;
+    }
     try {
-      const blob = await makeBackup();
-      const file = new File([blob], fileName, { type: 'application/json' });
-      await navigator.share({ files: [file], title: '照片日記備份' });
+      await navigator.share({ files: [readyFile], title: '照片日記備份' });
       markBackedUp();
       toast('備份完成');
+      readyFile = null;
+      shareBtn.textContent = '備份並存到雲端硬碟';
     } catch (err) {
-      if (err && err.name !== 'AbortError') { console.error(err); toast('分享失敗，請改用「下載備份檔」'); }
-    } finally { shareBtn.disabled = false; }
+      if (err && err.name === 'AbortError') return; // 自己按取消
+      console.error(err);
+      toast(`分享失敗（${err && err.name || '未知錯誤'}），請改用「下載備份檔」`);
+    }
   });
 
   const dlBtn = app.querySelector('#download');
