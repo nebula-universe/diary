@@ -313,6 +313,8 @@ body.editing .tabbar { display: none; }
 .section { margin-top: 32px; }
 .section p { color: var(--text-2); font-size: .88rem; margin: 0 0 14px; }
 .stack > * + * { margin-top: 10px; }
+.bk-panel { border: 1px solid var(--line); padding: 18px 16px; }
+.bk-file { font-size: .8rem; color: var(--text); word-break: break-all; }
 
 /* ---------- Lightbox ---------- */
 #lightbox {

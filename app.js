@@ -18,6 +18,7 @@ const PHOTO_Q = 0.85;
 const THUMB_MAX = 400;
 const THUMB_Q = 0.75;
 const BACKUP_REMIND_DAYS = 30;
+const BACKUP_PART_MAX = 40 * 1024 * 1024; // 每份備份檔的大小上限（Chrome 一次最多分享 50 MB）
 
 const MONTH_EN = ['JANUARY', 'FEBRUARY', 'MARCH', 'APRIL', 'MAY', 'JUNE', 'JULY', 'AUGUST', 'SEPTEMBER', 'OCTOBER', 'NOVEMBER', 'DECEMBER'];
 const MON_EN = MONTH_EN.map(m => m.slice(0, 3));
@@ -315,7 +316,7 @@ function matches(e) {
 
 function renderList() {
   const lastBackup = Number(localStorage.getItem('lastBackup') || 0);
-  const needBackup = entries.length > 0 && (Date.now() - lastBackup) > BACKUP_REMIND_DAYS * 864e5;
+  const needBackup = unbackedEntries().length > 0 && (Date.now() - lastBackup) > BACKUP_REMIND_DAYS * 864e5;
   const now = new Date();
   const t = todayStr();
   const memories = memoriesFor(t);
@@ -761,10 +762,47 @@ async function dataURLToBlob(url) {
   return (await fetch(url)).blob();
 }
 
-async function buildBackup() {
-  const out = [`{"app":"photo-diary","version":1,"exportedAt":${JSON.stringify(new Date().toISOString())},"entries":[`];
-  for (let i = 0; i < entries.length; i++) {
-    const e = entries[i];
+// 記住每篇日記「備份到哪個版本」：{ 日記編號: 當時的 updatedAt }，修改過就會重新列為未備份
+function readBackedUp() {
+  try { return JSON.parse(localStorage.getItem('backedUp')) || {}; } catch (_) { return {}; }
+}
+function markEntriesBackedUp(list) {
+  const map = readBackedUp();
+  for (const e of list) map[e.id] = e.updatedAt;
+  const alive = new Set(entries.map(e => e.id));
+  for (const id of Object.keys(map)) if (!alive.has(id)) delete map[id];
+  localStorage.setItem('backedUp', JSON.stringify(map));
+}
+function unbackedEntries() {
+  const map = readBackedUp();
+  return entries.filter(e => map[e.id] !== e.updatedAt);
+}
+
+// 估計一篇日記在備份檔裡的大小（照片轉成文字約增加三分之一）
+function backupSize(e) {
+  const photos = e.photos.reduce((n, p) => n + (p.blob.size + p.thumb.size) * 4 / 3 + (p.caption || '').length * 3 + 200, 0);
+  return photos + e.text.length * 3 + 300;
+}
+// 由舊到新分成幾份，每份不超過上限；單篇日記不會拆開
+function planParts(list) {
+  const parts = [];
+  let size = Infinity;
+  for (const e of list.slice().reverse()) {
+    const n = backupSize(e);
+    if (size + n > BACKUP_PART_MAX) { parts.push([]); size = 0; }
+    parts[parts.length - 1].push(e);
+    size += n;
+  }
+  return parts;
+}
+
+// 每一份都是完整的備份檔，可以單獨還原。
+// 內容是 JSON，但一定要存成 .txt：Chrome 不允許分享 .json（canShare 卻仍回報可以），每次最多 50 MB
+async function buildBackup(list, info) {
+  const head = JSON.stringify({ app: 'photo-diary', version: 1, exportedAt: new Date().toISOString(), ...info });
+  const out = [head.slice(0, -1) + ',"entries":['];
+  for (let i = 0; i < list.length; i++) {
+    const e = list[i];
     const photos = [];
     for (const p of e.photos) {
       photos.push({ id: p.id, caption: p.caption, image: await blobToDataURL(p.blob), thumb: await blobToDataURL(p.thumb) });
@@ -772,7 +810,35 @@ async function buildBackup() {
     out.push((i ? ',' : '') + JSON.stringify({ ...e, photos }));
   }
   out.push(']}');
-  return new Blob(out, { type: 'application/json' });
+  return new Blob(out, { type: 'text/plain' });
+}
+
+// 匯入一個備份檔。手機上已有較新的版本時不覆蓋
+async function importBackupFile(file) {
+  let data;
+  try { data = JSON.parse(await file.text()); } catch (err) {
+    throw new Error(file.size > 500 * 1024 * 1024 ? '檔案太大，手機無法讀取' : '檔案不完整，或不是備份檔');
+  }
+  if (!data || data.app !== 'photo-diary' || !Array.isArray(data.entries)) throw new Error('這不是照片日記的備份檔');
+  const local = new Map(entries.map(e => [e.id, e]));
+  const saved = [];
+  let kept = 0;
+  for (const e of data.entries) {
+    const id = e.id || uid();
+    const updatedAt = e.updatedAt || e.createdAt || Date.now();
+    const mine = local.get(id);
+    if (mine && mine.updatedAt > updatedAt) { kept++; continue; }
+    const photos = [];
+    for (const p of e.photos || []) {
+      photos.push({ id: p.id || uid(), caption: p.caption || '', blob: await dataURLToBlob(p.image), thumb: await dataURLToBlob(p.thumb || p.image) });
+    }
+    const record = { id, date: e.date, mood: e.mood || '', text: e.text || '', photos, createdAt: e.createdAt || updatedAt, updatedAt };
+    await dbPut(record);
+    saved.push(record);
+  }
+  await loadAll();
+  markEntriesBackedUp(saved);
+  return { saved: saved.map(e => e.id), kept, backupId: data.backupId, part: data.part, parts: data.parts };
 }
 
 function fmtBytes(n) {
@@ -784,9 +850,8 @@ function fmtBytes(n) {
 async function renderSettings() {
   const photoCount = entries.reduce((n, e) => n + e.photos.length, 0);
   const lastBackup = Number(localStorage.getItem('lastBackup') || 0);
-  const canShareFiles = !!(navigator.canShare && (
-    navigator.canShare({ files: [new File(['x'], 'x.json', { type: 'application/json' })] }) ||
-    navigator.canShare({ files: [new File(['x'], 'x.txt', { type: 'text/plain' })] })));
+  const canShareFiles = !!(navigator.canShare && navigator.canShare({ files: [new File(['x'], 'x.txt', { type: 'text/plain' })] }));
+  const fresh = unbackedEntries();
 
   app.innerHTML = `
     <header class="masthead"><div class="kicker">Settings</div><h1>設定</h1></header>
@@ -794,28 +859,30 @@ async function renderSettings() {
       <div class="stat"><span>日記篇數</span><b>${entries.length}</b></div>
       <div class="stat"><span>照片張數</span><b>${photoCount}</b></div>
       <div class="stat"><span>已使用空間</span><b id="usage">…</b></div>
+      <div class="stat"><span>還沒備份</span><b>${fresh.length} 篇</b></div>
       <div class="stat"><span>上次備份</span><b>${lastBackup ? new Date(lastBackup).toLocaleDateString('zh-TW') : '從未備份'}</b></div>
     </div>
 
     <section class="section">
       <div class="kicker">Backup</div><h2>備份</h2>
-      <p>日記只存在這部手機的瀏覽器裡。建議每個月備份一次，把備份檔存到 Google 雲端硬碟，換手機時就能還原。</p>
-      <div class="stack">
-        ${canShareFiles ? `<button class="btn primary block" id="share">備份並存到雲端硬碟</button>` : ''}
-        <button class="btn ${canShareFiles ? '' : 'primary'} block" id="download">下載備份檔</button>
+      <p>日記只存在這部手機的瀏覽器裡。建議每個月備份一次，存到 Google 雲端硬碟，換手機時就能還原。</p>
+      <div class="stack" id="bk-start">
+        <button class="btn primary block" id="bk-new" ${fresh.length ? '' : 'disabled'}>${fresh.length ? `備份新增的日記（${fresh.length} 篇）` : '日記都備份好了'}</button>
+        <button class="btn block" id="bk-full" ${entries.length ? '' : 'disabled'}>全部重新備份</button>
+        <p class="small">「備份新增的」只包含上次備份後新寫或改過的日記，所以<b>舊的備份檔要留著</b>。</p>
       </div>
-      <p class="small" id="bk-status" style="margin-top:10px" hidden></p>
+      <div class="bk-panel" id="bk-panel" hidden></div>
     </section>
 
     <section class="section">
       <div class="kicker">Restore</div><h2>還原</h2>
-      <p>選擇之前的備份檔（diary-backup 開頭的 .json 或 .txt）。相同的日記會被覆蓋，其他日記會保留。</p>
-      <label class="btn block">選擇備份檔<input type="file" id="import" accept=".json,.txt,application/json,text/plain" hidden></label>
+      <p>選擇所有備份檔（diary-backup 開頭的 .txt 或 .json），可以<b>一次選很多個</b>：長按第一個，再點其他的。同一篇日記會保留較新的版本。</p>
+      <label class="btn block"><span id="import-label">選擇備份檔</span><input type="file" id="import" multiple accept=".json,.txt,application/json,text/plain,application/octet-stream" hidden></label>
     </section>
 
     <section class="section">
       <div class="kicker">About</div><h2>關於</h2>
-      <p>照片日記 v7　·　所有資料只存在這部手機，不會上傳到任何地方。</p>
+      <p>照片日記 v8　·　所有資料只存在這部手機，不會上傳到任何地方。</p>
       <p id="persist"></p>
       <button class="btn block" id="force-update">強制更新 App</button>
       <p class="small muted" style="margin-top:8px">上傳新版後沒有變化時使用。只會重新下載程式，日記和照片不受影響。</p>
@@ -845,96 +912,128 @@ async function renderSettings() {
     });
   }
 
-  const status = app.querySelector('#bk-status');
-  const fileName = `diary-backup-${todayStr()}.json`;
-  async function makeBackup() {
-    status.hidden = false;
-    status.textContent = '正在準備備份檔…';
-    const blob = await buildBackup();
-    status.textContent = `備份檔大小：${fmtBytes(blob.size)}`;
-    return blob;
-  }
-  const markBackedUp = () => localStorage.setItem('lastBackup', String(Date.now()));
+  /* ----- 備份：分成幾份，一份一份存 ----- */
+  const panel = app.querySelector('#bk-panel');
+  const startBox = app.querySelector('#bk-start');
 
-  // 分享分兩步：照片多時準備備份檔要好幾秒，
-  // 但 Chrome 規定「按下按鈕後幾秒內」才能叫出分享選單，所以先準備好、再請使用者按一次。
-  const shareBtn = app.querySelector('#share');
-  let readyFile = null;
-  const toShareFile = blob => {
-    const json = new File([blob], fileName, { type: 'application/json' });
-    if (navigator.canShare({ files: [json] })) return json;
-    // 有些手機不讓分享 .json，改用純文字檔（內容一樣，還原時也能選）
-    return new File([blob], fileName.replace(/\.json$/, '.txt'), { type: 'text/plain' });
-  };
-  if (shareBtn) shareBtn.addEventListener('click', async () => {
-    if (!readyFile) {
-      shareBtn.disabled = true;
+  function startBackup(list, kind) {
+    const parts = planParts(list);
+    const backupId = uid();
+    const now = new Date();
+    const stamp = `${todayStr()}-${pad(now.getHours())}${pad(now.getMinutes())}`;
+    startBox.hidden = true;
+    panel.hidden = false;
+    step(0);
+
+    async function step(i) {
+      const title = parts.length > 1 ? `第 ${i + 1} 份，共 ${parts.length} 份` : '備份檔';
+      panel.innerHTML = `<p><b>${title}</b><br>正在準備…</p>`;
+      const name = `diary-backup-${stamp}-${kind}` + (parts.length > 1 ? `-${i + 1}of${parts.length}` : '') + '.txt';
+      let blob;
       try {
-        readyFile = toShareFile(await makeBackup());
-        shareBtn.textContent = '準備好了，點這裡存到雲端硬碟';
+        blob = await buildBackup(parts[i], { backupId, kind, part: i + 1, parts: parts.length });
       } catch (err) {
-        console.error(err); toast('備份失敗');
-      } finally { shareBtn.disabled = false; }
-      return;
-    }
-    try {
-      await navigator.share({ files: [readyFile], title: '照片日記備份' });
-      markBackedUp();
-      toast('備份完成');
-      readyFile = null;
-      shareBtn.textContent = '備份並存到雲端硬碟';
-    } catch (err) {
-      if (err && err.name === 'AbortError') return; // 自己按取消
-      console.error(err);
-      toast(`分享失敗（${err && err.name || '未知錯誤'}），請改用「下載備份檔」`);
-    }
-  });
-
-  const dlBtn = app.querySelector('#download');
-  dlBtn.addEventListener('click', async () => {
-    dlBtn.disabled = true;
-    try {
-      const blob = await makeBackup();
-      const a = document.createElement('a');
-      const u = URL.createObjectURL(blob);
-      a.href = u; a.download = fileName;
-      document.body.appendChild(a); a.click(); a.remove();
-      setTimeout(() => URL.revokeObjectURL(u), 60000);
-      markBackedUp();
-      toast('已下載備份檔');
-    } catch (err) { console.error(err); toast('備份失敗'); }
-    finally { dlBtn.disabled = false; }
-  });
-
-  app.querySelector('#import').addEventListener('change', async ev => {
-    const file = ev.target.files[0];
-    ev.target.value = '';
-    if (!file) return;
-    try {
-      const data = JSON.parse(await file.text());
-      if (data.app !== 'photo-diary' || !Array.isArray(data.entries)) throw new Error('這不是照片日記的備份檔');
-      if (!confirm(`備份檔裡有 ${data.entries.length} 篇日記，要匯入嗎？`)) return;
-      toast('匯入中…');
-      let n = 0;
-      for (const e of data.entries) {
-        const photos = [];
-        for (const p of e.photos || []) {
-          photos.push({ id: p.id || uid(), caption: p.caption || '', blob: await dataURLToBlob(p.image), thumb: await dataURLToBlob(p.thumb || p.image) });
-        }
-        await dbPut({
-          id: e.id || uid(), date: e.date, mood: e.mood || '', text: e.text || '', photos,
-          createdAt: e.createdAt || Date.now(), updatedAt: e.updatedAt || Date.now(),
-        });
-        n++;
+        console.error(err);
+        toast('備份失敗，請再試一次');
+        if (panel.isConnected) renderSettings();
+        return;
       }
-      await loadAll();
-      requestPersist();
-      toast(`已匯入 ${n} 篇日記`);
-      renderSettings();
-    } catch (err) {
-      console.error(err);
-      alert('匯入失敗：' + (err.message || err));
+      if (panel.isConnected) ready();
+
+      // 檔案準備好才出現按鈕：Chrome 規定按下後馬上就要叫出分享選單
+      function ready(message = '') {
+        panel.innerHTML = `
+          <p><b>${title}</b>　${parts[i].length} 篇，${fmtBytes(blob.size)}</p>
+          ${message ? `<p>${message}</p>` : ''}
+          <div class="stack">
+            ${canShareFiles ? `<button class="btn primary block" id="bk-share">存到雲端硬碟</button>` : ''}
+            <button class="btn ${canShareFiles ? '' : 'primary'} block" id="bk-dl">下載到手機</button>
+            <button class="btn ghost block" id="bk-stop">${i ? '先停在這裡' : '取消'}</button>
+          </div>`;
+        panel.querySelector('#bk-stop').addEventListener('click', () => renderSettings());
+        panel.querySelector('#bk-dl').addEventListener('click', () => {
+          const a = document.createElement('a');
+          const u = URL.createObjectURL(blob);
+          a.href = u; a.download = name;
+          document.body.appendChild(a); a.click(); a.remove();
+          setTimeout(() => URL.revokeObjectURL(u), 60000);
+          confirmSaved('請確認手機的「下載」資料夾裡有這個檔案，之後記得上傳到雲端硬碟：', name);
+        });
+        const shareBtn = panel.querySelector('#bk-share');
+        if (shareBtn) shareBtn.addEventListener('click', async () => {
+          const file = new File([blob], name, { type: 'text/plain' });
+          shareBtn.disabled = true;
+          try {
+            await navigator.share({ files: [file] });
+            confirmSaved('請確認雲端硬碟裡有這個檔案，而且已經上傳完成：', file.name);
+          } catch (err) {
+            shareBtn.disabled = false;
+            if (err && err.name === 'AbortError') return; // 自己按取消
+            console.error(err);
+            ready(`分享失敗（${esc(err && err.name || '未知錯誤')}），請改按「下載到手機」，再自己上傳到雲端硬碟。`);
+          }
+        });
+      }
+
+      // App 看不到雲端硬碟，所以請使用者確認後才算備份完成
+      function confirmSaved(message, fileName) {
+        if (!panel.isConnected) return;
+        const last = i === parts.length - 1;
+        panel.innerHTML = `
+          <p><b>${title}</b></p>
+          <p>${message}<br><span class="bk-file">${esc(fileName)}</span></p>
+          <div class="stack">
+            <button class="btn primary block" id="bk-ok">${last ? '存好了' : '存好了，下一份'}</button>
+            <button class="btn block" id="bk-again">沒有存到，再試一次</button>
+          </div>`;
+        panel.querySelector('#bk-again').addEventListener('click', () => ready());
+        panel.querySelector('#bk-ok').addEventListener('click', () => {
+          markEntriesBackedUp(parts[i]);
+          if (!last) { step(i + 1); return; }
+          localStorage.setItem('lastBackup', String(Date.now()));
+          renderSettings();
+          toast('備份完成');
+        });
+      }
     }
+  }
+  app.querySelector('#bk-new').addEventListener('click', () => startBackup(unbackedEntries(), 'new'));
+  app.querySelector('#bk-full').addEventListener('click', () => startBackup(entries, 'full'));
+
+  /* ----- 還原：可以一次選很多個檔案 ----- */
+  app.querySelector('#import').addEventListener('change', async ev => {
+    const files = [...ev.target.files];
+    ev.target.value = '';
+    if (!files.length || !confirm(`要匯入這 ${files.length} 個備份檔嗎？`)) return;
+    const input = ev.target;
+    const label = app.querySelector('#import-label');
+    input.disabled = true;
+    const saved = new Set(), sets = new Map(), problems = [];
+    let kept = 0;
+    for (let i = 0; i < files.length; i++) {
+      label.textContent = `匯入中…（${i + 1} / ${files.length}）請不要關閉`;
+      try {
+        const res = await importBackupFile(files[i]);
+        res.saved.forEach(id => saved.add(id));
+        kept += res.kept;
+        if (res.backupId && res.parts > 1) {
+          if (!sets.has(res.backupId)) sets.set(res.backupId, { parts: res.parts, got: new Set(), name: files[i].name });
+          sets.get(res.backupId).got.add(res.part);
+        }
+      } catch (err) {
+        console.error(err);
+        problems.push(`${files[i].name}：${err && err.name === 'QuotaExceededError' ? '手機儲存空間不足' : (err && err.message) || err}`);
+      }
+    }
+    await loadAll();
+    for (const { parts, got, name } of sets.values()) {
+      const missing = Array.from({ length: parts }, (_, k) => k + 1).filter(k => !got.has(k));
+      if (missing.length) problems.push(`和「${name}」同一次的備份共 ${parts} 份，這次沒有匯入第 ${missing.join('、')} 份`);
+    }
+    requestPersist();
+    if (label.isConnected) renderSettings();
+    if (problems.length) alert(`已匯入 ${saved.size} 篇日記，但有些地方要注意：\n\n${problems.join('\n')}`);
+    else toast(`已匯入 ${saved.size} 篇日記` + (kept ? `，${kept} 篇保留手機上較新的版本` : ''));
   });
 }
 
